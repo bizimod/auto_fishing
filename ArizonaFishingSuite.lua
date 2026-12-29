@@ -7,9 +7,9 @@
 -- encoding, lib.moonloader.
 --
 -- Управление:
---   F7  (или F9) - открыть/закрыть меню
---   F8           - включить/выключить автоловлю
---   F10          - включить/выключить авторазделку
+--   /afs menu    - открыть/закрыть меню (также F9)
+--   /afs fish    - включить/выключить автоловлю
+--   /afs cut     - включить/выключить авторазделку (также F10)
 --   /afs [fish|cut|off|menu|stats|reset|resetall|debug|log|help]
 --   /afish [...] - совместимость: вкл/выкл ловлю
 --   /fc [...]    - совместимость: вкл/выкл разделку
@@ -26,7 +26,7 @@
 
 script_name("Arizona Fishing Suite")
 script_author("DeepSeek Harness")
-script_version("1.0.0")
+script_version("1.0.1")
 script_description("Автоловля и авторазделка рыбы Arizona RP: режимы по выбору, общая статистика и отладочный лог")
 
 require "lib.moonloader"
@@ -41,7 +41,18 @@ local sampev = require "lib.samp.events"
 encoding.default = "CP1251"
 local u8 = encoding.UTF8
 
-local SUITE_VERSION = "1.0.0"
+local SUITE_VERSION = "1.0.1"
+
+-- Мини-трасса загрузки: помогает понять, на каком этапе скрипт падает,
+-- если moonloader.log обрывается на строке "New script".
+local BOOT_LOG_PATH = getWorkingDirectory() .. "\\config\\ArizonaFishingSuite_boot.log"
+local boot_fh = io.open(BOOT_LOG_PATH, "w")
+local function boot(msg)
+    if not boot_fh then return end
+    boot_fh:write(os.date("%H:%M:%S"), " ", msg, "\n")
+    boot_fh:flush()
+end
+boot("start")
 
 -- ============================================================================
 -- WinAPI через FFI (объявления двух ядер с разными префиксами)
@@ -82,6 +93,8 @@ unsigned long __stdcall AFB_GetCurrentProcessId(void) __asm__("GetCurrentProcess
 unsigned long long __stdcall AFB_GetTickCount64(void) __asm__("GetTickCount64");
 int __stdcall AFB_GetClientRect(void*, AFB_RECT*) __asm__("GetClientRect");
 int __stdcall AFB_ClientToScreen(void*, AFB_POINT*) __asm__("ClientToScreen");
+int __stdcall AFB_SetCursorPos(int, int) __asm__("SetCursorPos");
+int __stdcall AFB_GetCursorPos(AFB_POINT*) __asm__("GetCursorPos");
 
 typedef struct { long left; long top; long right; long bottom; } AFC_RECT;
 typedef struct { long x; long y; } AFC_POINT;
@@ -120,11 +133,13 @@ unsigned long long __stdcall AFC_GetTickCount64(void) __asm__("GetTickCount64");
 int __stdcall AFC_GetClientRect(void*, AFC_RECT*) __asm__("GetClientRect");
 int __stdcall AFC_ClientToScreen(void*, AFC_POINT*) __asm__("ClientToScreen");
 ]]
+boot("ffi.cdef done")
 
 local gdi = ffi.load("gdi32")
 local user32 = ffi.load("user32")
 local kernel32 = ffi.load("kernel32")
 local NULL = ffi.cast("void*", 0)
+boot("ffi libs done")
 
 local function now_ms()
     return tonumber(kernel32.AFB_GetTickCount64())
@@ -144,7 +159,7 @@ end
 local DEFAULTS = {
     settings = {
         -- ловля
-        fishTarget = 0,          -- 0 = только жёлтая зона, 1 = зелёная + жёлтая
+        fishTarget = 1,          -- 0 = только жёлтая зона, 1 = зелёная + жёлтая
         fishPress = 0,           -- 0 = Пробел, 1 = ЛКМ
         fishHold = false,        -- удерживать клавишу вместо частых нажатий
         fishAutoHook = true,     -- автоподсечка ENTER по сообщению о поклёвке
@@ -167,16 +182,38 @@ local DEFAULTS = {
         -- интерфейс и отладка
         showOverlay = true,
         debugOverlay = false,
-        debugLog = false
+        debugLog = false,
+        -- версия схемы конфига (нужна для однократной миграции старых INI)
+        configVersion = 2
     }
 }
 
+local function config_has_version_key()
+    local f = io.open(getWorkingDirectory() .. "\\config\\ArizonaFishingSuite.ini", "r")
+    if not f then return false end
+    local found = false
+    for line in f:lines() do
+        if line:match("^%s*configVersion%s*=") then found = true; break end
+    end
+    f:close()
+    return found
+end
+
 local cfg = inicfg.load(DEFAULTS, "ArizonaFishingSuite.ini") or {}
+-- Проверяем сам файл, а не таблицу inicfg: некоторые версии inicfg могут
+-- заранее подмешивать значения по умолчанию.
+local legacy_config = not config_has_version_key()
 if type(cfg.settings) ~= "table" then cfg.settings = {} end
 for k, v in pairs(DEFAULTS.settings) do
     if cfg.settings[k] == nil or type(cfg.settings[k]) ~= type(v) then
         cfg.settings[k] = v
     end
+end
+if legacy_config then
+    -- Старый дефолт «только жёлтая зона» слишком узкий для новой мини-игры.
+    -- Один раз переводим такие конфиги на «зелёная + жёлтая».
+    cfg.settings.fishTarget = 1
+    cfg.settings.configVersion = 2
 end
 
 local f_target = new.int(cfg.settings.fishTarget)
@@ -237,6 +274,7 @@ local function clamp_cut()
 end
 clamp_fish()
 clamp_cut()
+boot("config done")
 
 local function save_cfg()
     clamp_fish()
@@ -266,6 +304,7 @@ local function save_cfg()
     s.debugLog = debug_log[0]
     inicfg.save(cfg, "ArizonaFishingSuite.ini")
 end
+if legacy_config then save_cfg() end
 
 -- ============================================================================
 -- Состояние режима (0 = выкл, 1 = ловля, 2 = разделка)
@@ -777,8 +816,8 @@ local function toggle_mode(m)
 end
 
 local function mode_suffix()
-    if suite.mode == 1 then return "F8 - выключить, F7 - меню."
-    elseif suite.mode == 2 then return "F10 - выключить, F7 - меню."
+    if suite.mode == 1 then return "/afs fish - выключить, /afs menu - меню."
+    elseif suite.mode == 2 then return "/afs cut - выключить, /afs menu - меню."
     end
     return ""
 end
@@ -844,6 +883,7 @@ local function handle_command(arg, source)
     arg = (arg or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local cmd = arg:lower()
     source = source or "afs"
+    dlog("CMD", "команда: /%s %s", tostring(source), cmd)
 
     if cmd == "" then
         if source == "afish" then
@@ -903,6 +943,7 @@ load_stats()
 if debug_log[0] then
     set_debug_log(true, true)
 end
+boot("stats/logger done")
 
 -- ============================================================================
 -- МОДУЛЬ ЛОВЛИ (ядро перенесено из ArizonaFishingBot без изменения алгоритмов)
@@ -928,8 +969,6 @@ do
 -- ============================================================================
 local VK_SPACE = 0x20
 local VK_RETURN = 0x0D
-local KEY_F7 = 0x76
-local KEY_F8 = 0x77
 
 local input_held = false
 local input_held_kind = nil
@@ -970,6 +1009,24 @@ local function press_enter()
     user32.AFB_keybd_event(VK_RETURN, 0, 2, 0)
 end
 
+-- Клик по экранным координатам с возвратом курсора на место.
+local function click_screen(x, y)
+    local pt = ffi.new("AFB_POINT")
+    user32.AFB_GetCursorPos(pt)
+    local oldX, oldY = tonumber(pt.x), tonumber(pt.y)
+    user32.AFB_SetCursorPos(math.floor(x + 0.5), math.floor(y + 0.5))
+    wait(25)
+    user32.AFB_mouse_event(0x0001, 0, 0, 0, 0)
+    user32.AFB_mouse_event(0x0002, 0, 0, 0, 0)
+    wait(35)
+    user32.AFB_mouse_event(0x0004, 0, 0, 0, 0)
+    wait(20)
+    if oldX then
+        user32.AFB_SetCursorPos(oldX, oldY)
+        user32.AFB_mouse_event(0x0001, 0, 0, 0, 0)
+    end
+end
+
 -- ============================================================================
 -- Захват экрана и распознавание мини-игры
 -- ============================================================================
@@ -980,7 +1037,11 @@ end
 
 -- Радиусы замера стрелки задаются в долях найденного радиуса цветной дуги.
 local NEEDLE_RADII = { 0.25, 0.32, 0.39, 0.46, 0.53, 0.60, 0.67, 0.74, 0.81, 0.88, 0.95 }
-local ZONE_SAMPLES = 7
+local ZONE_SAMPLES = 9
+-- Доли высоты клиента для геометрии циферблата. Используются как надёжный
+-- резерв, если автокалибровка не дала результат или дала явно ложный.
+local FISH_R_RATIO = 0.2715
+local FISH_CY_RATIO = 0.6458
 local ZONE_TRIM = 0.12
 
 local geom = nil -- { cx, cy, r, rMin, rMax } в пикселях клиентской области окна
@@ -1018,18 +1079,23 @@ local vision = {
 local function color_class(r, g, b)
     local mx = math.max(r, g, b)
     local mn = math.min(r, g, b)
-    if mx < 85 or mx - mn < 30 then return nil end
-    if g >= r + 20 and g >= b + 50 and g > 110 and r < 200 then return "G" end
-    if r >= 170 and g >= 110 and r >= g + 15 and g >= b + 40 and r >= b + 55 then return "Y" end
+    if mx < 70 or mx - mn < 22 then return nil end
+    -- Синие/красные зоны оставляем строгими, чтобы не цеплять фон.
     if b >= 170 and b >= r + 80 and b >= g + 50 then return "B" end
+    -- Жёлтая/оранжевая и желтовато-зелёная части разрешённой зоны:
+    -- в игре они бывают приглушёнными, а жёлтый может уходить в оранжевый.
+    if r >= 130 and g >= 85 and r >= b + 30 and g >= b + 20
+        and r >= g - 20 and g >= r - 90 then return "Y" end
     if r >= 150 and r >= g + 70 and r >= b + 60 then return "R" end
+    -- Зелёная зона, в том числе приглушённая (в состоянии «ПРОМАХ»).
+    if g >= 75 and g >= r + 8 and g >= b + 20 and r < 210 then return "G" end
     return nil
 end
 
 local function destroy_capture()
     if cap.bmp ~= NULL then gdi.AFB_DeleteObject(cap.bmp) end
     if cap.mem_dc ~= NULL then gdi.AFB_DeleteDC(cap.mem_dc) end
-    if cap.screen_dc ~= NULL then gdi.AFB_ReleaseDC(NULL, cap.screen_dc) end
+    if cap.screen_dc ~= NULL then user32.AFB_ReleaseDC(NULL, cap.screen_dc) end
     cap.screen_dc = NULL
     cap.mem_dc = NULL
     cap.bmp = NULL
@@ -1055,17 +1121,17 @@ end
 -- Снимает прямоугольник экрана и возвращает координаты цветных пикселей
 -- (в долях от левого верхнего угла прямоугольника).
 local function capture_color_points(screenX, screenY, rw, rh, step)
-    local screen_dc = gdi.AFB_GetDC(NULL)
+    local screen_dc = user32.AFB_GetDC(NULL)
     if screen_dc == NULL then return nil end
     local mem_dc = gdi.AFB_CreateCompatibleDC(screen_dc)
     if mem_dc == NULL then
-        gdi.AFB_ReleaseDC(NULL, screen_dc)
+        user32.AFB_ReleaseDC(NULL, screen_dc)
         return nil
     end
     local bmp = gdi.AFB_CreateCompatibleBitmap(screen_dc, rw, rh)
     if bmp == NULL then
         gdi.AFB_DeleteDC(mem_dc)
-        gdi.AFB_ReleaseDC(NULL, screen_dc)
+        user32.AFB_ReleaseDC(NULL, screen_dc)
         return nil
     end
     local buf = ffi.new("unsigned char[?]", rw * rh * 4)
@@ -1106,7 +1172,7 @@ local function capture_color_points(screenX, screenY, rw, rh, step)
 
     gdi.AFB_DeleteObject(bmp)
     gdi.AFB_DeleteDC(mem_dc)
-    gdi.AFB_ReleaseDC(NULL, screen_dc)
+    user32.AFB_ReleaseDC(NULL, screen_dc)
     if copied == 0 then return nil end
     return xs, ys
 end
@@ -1205,17 +1271,17 @@ local function init_gauge_capture(hwnd, cw, ch, cx0, cy0, g)
     local rh = math.ceil(top + bottom)
     if rw < 64 or rh < 64 then return false end
 
-    local screen_dc = gdi.AFB_GetDC(NULL)
+    local screen_dc = user32.AFB_GetDC(NULL)
     if screen_dc == NULL then return false end
     local mem_dc = gdi.AFB_CreateCompatibleDC(screen_dc)
     if mem_dc == NULL then
-        gdi.AFB_ReleaseDC(NULL, screen_dc)
+        user32.AFB_ReleaseDC(NULL, screen_dc)
         return false
     end
     local bmp = gdi.AFB_CreateCompatibleBitmap(screen_dc, rw, rh)
     if bmp == NULL then
         gdi.AFB_DeleteDC(mem_dc)
-        gdi.AFB_ReleaseDC(NULL, screen_dc)
+        user32.AFB_ReleaseDC(NULL, screen_dc)
         return false
     end
 
@@ -1267,12 +1333,14 @@ local function init_gauge_capture(hwnd, cw, ch, cx0, cy0, g)
         cap.needleDegs[#cap.needleDegs + 1] = deg
     end
 
-    -- Радиусы для замера цветной дуги (внутри найденного кольца зон).
+    -- Радиусы для замера цветной дуги. Берём окно относительно среднего
+    -- радиуса R, а не rMin/rMax: автокалибровка может захватить внешний
+    -- обод/текст и сильно раздуть границы кольца.
     local zoneRadii = {}
-    local lo = g.rMin + ZONE_TRIM * (g.rMax - g.rMin)
-    local hi = g.rMax - ZONE_TRIM * (g.rMax - g.rMin)
+    local zlo = Rz * 0.88
+    local zhi = Rz * 1.12
     for k = 0, ZONE_SAMPLES - 1 do
-        zoneRadii[#zoneRadii + 1] = lo + (hi - lo) * (k / (ZONE_SAMPLES - 1))
+        zoneRadii[#zoneRadii + 1] = zlo + (zhi - zlo) * (k / (ZONE_SAMPLES - 1))
     end
 
     cap.zonePixels = {}
@@ -1307,6 +1375,64 @@ local function capture_frame()
     if ok == 0 then return false end
     local copied = gdi.AFB_GetDIBits(cap.mem_dc, cap.bmp, 0, cap.h, cap.buf, cap.bmi, 0)
     return copied ~= 0
+end
+
+-- Модалка «КЛЮЁТ» с кнопкой «Подсечь»: ищем широкую белую кнопку в нижней
+-- части области циферблата и кликаем по ней. Это заменяет старую
+-- автоподсечку по сообщению чата для нового интерфейса рыбалки.
+local starter_guard = 0
+local last_starter_scan = 0
+
+local function find_white_button()
+    if not cap.ready or cap.buf32 == nil then return nil end
+    local w, h = cap.w, cap.h
+    local yStart = math.floor(h * 0.50)
+    local minCount = math.max(20, math.floor(w * 0.30 / 2))
+    local best, bestY, bestMinX, bestMaxX = 0, nil, nil, nil
+    for y = yStart, h - 1, 2 do
+        local base = y * w
+        local cnt, firstX, lastX = 0, nil, nil
+        for x = 0, w - 1, 2 do
+            local px = tonumber(cap.buf32[base + x])
+            local r = bit.band(bit.rshift(px, 16), 255)
+            local g = bit.band(bit.rshift(px, 8), 255)
+            local b = bit.band(px, 255)
+            if r >= 235 and g >= 235 and b >= 235
+                and math.abs(r - g) <= 25 and math.abs(g - b) <= 25 then
+                cnt = cnt + 1
+                if firstX == nil then firstX = x end
+                lastX = x
+            end
+        end
+        if cnt > best then
+            best, bestY, bestMinX, bestMaxX = cnt, y, firstX, lastX
+        end
+    end
+    if best >= minCount and bestY ~= nil and bestMinX ~= nil then
+        local cxLocal = (bestMinX + bestMaxX) / 2
+        return cap.x0 + cxLocal, cap.y0 + bestY
+    end
+    return nil
+end
+
+local function suppress_starter(ms)
+    local t = now_ms()
+    if t + ms > starter_guard then starter_guard = t + ms end
+end
+
+local function try_click_starter()
+    local t = now_ms()
+    if t < starter_guard then return false end
+    if t - last_starter_scan < 100 then return false end
+    last_starter_scan = t
+    local bx, by = find_white_button()
+    if bx == nil then return false end
+    starter_guard = t + 1800
+    if Fish and Fish.on_note then
+        pcall(Fish.on_note, "Автоподсечка: клик по кнопке «Подсечь»")
+    end
+    click_screen(bx, by)
+    return true
 end
 
 -- Ищет самый длинный связный участок цветов (с допуском пропусков gap).
@@ -1409,13 +1535,32 @@ local function analyze()
         cls[i] = bestCls
     end
 
-    local bestLo, bestHi, bestLen = find_run(cls, #cls, GY, 3)
+    -- Если цветных секторов на дуге почти нет, значит мини-игра не открыта
+    -- (или видна только тусклая модалка «КЛЮЁТ»). Не нажимаем в этот момент.
+    local coloredAngles = 0
+    for i = 1, #cap.zonePixels do
+        if cls[i] ~= nil then coloredAngles = coloredAngles + 1 end
+    end
+    if coloredAngles < 10 then
+        vision.needle = nil
+        vision.targetLo = nil
+        vision.targetHi = nil
+        vision.active = false
+        vision.yellowLo, vision.yellowHi = nil, nil
+        return
+    end
+
+    -- #cls для таблицы с пропусками (nil) в Lua не гарантирован: используем
+    -- явное количество секторов дуги.
+    local zoneCount = #cap.zonePixels
+    local bestLo, bestHi, bestLen = find_run(cls, zoneCount, GY, 3)
     local yLo, yHi, yLen = nil, nil, 0
     if bestLo ~= nil then
         -- жёлтая середина внутри найденной зоны
         local sub = {}
         for i = bestLo, bestHi do sub[i - bestLo + 1] = cls[i] end
-        local syLo, syHi = find_run(sub, #sub, ONLY_Y, 2)
+        local subLen = bestHi - bestLo + 1
+        local syLo, syHi = find_run(sub, subLen, ONLY_Y, 2)
         if syLo ~= nil then
             yLo = bestLo + syLo - 1
             yHi = bestLo + syHi - 1
@@ -1474,17 +1619,33 @@ local function ensure_geometry(hwnd, cw, ch, cx0, cy0)
         local t = now_ms()
         if t - last_calib_attempt < 300 then return false end
         last_calib_attempt = t
+
+        -- Ожидаемая геометрия циферблата по высоте клиента.
+        local expectedR = ch * FISH_R_RATIO
+        local expectedCy = ch * FISH_CY_RATIO
         local g = calibrate_geometry(cw, ch, cx0, cy0)
-        if g == nil then
-            vision.calibrated = false
-            vision.err = nil
-            return false
+        local calibrated = false
+        if g ~= nil
+            and math.abs(g.r - expectedR) <= expectedR * 0.10
+            and math.abs(g.cy - expectedCy) <= ch * 0.035 then
+            calibrated = true
+        end
+        if not calibrated then
+            -- Автокалибровка не удалась или дала заведомо ложный результат
+            -- (например, из-за текста внутри дуги). Используем расчётную геометрию.
+            local R = expectedR
+            g = { cx = cw * 0.5, cy = expectedCy, r = R,
+                  rMin = R * 0.88, rMax = R * 1.12, std = 0 }
+            vision.fallback = true
+        else
+            vision.fallback = false
         end
         geom = g
         last_needle_at = t
         vision.calibrated = true
         vision.err = nil
-        vision.geom_info = string.format("R=%.0f, cy=%.0f", g.r, g.cy)
+        vision.geom_info = string.format("R=%.0f, cy=%.0f, rMin=%.0f, rMax=%.0f%s",
+            g.r, g.cy, g.rMin, g.rMax, calibrated and " (авто)" or " (расчет)")
     end
 
     if (not cap.ready) or cap.hwnd ~= hwnd or cap.clientX ~= cx0 or cap.clientY ~= cy0
@@ -1542,6 +1703,7 @@ local function vision_thread()
                     else
                         vision.err = nil
                         analyze()
+                        try_click_starter()
                         local t = now_ms()
                         if vision.needle ~= nil then
                             last_needle_at = t
@@ -1622,6 +1784,12 @@ end
     end
 
     local function on_chat(clean, caught)
+        -- После поимки не кликаем по белому окну результата: его закрывает
+        -- автоперезаброс через Enter.
+        if caught then
+            suppress_starter(5000)
+        end
+
         -- Автоподсечка по сообщению о поклёвке
         if f_autohook[0] and enabled[0] and not caught then
             if clean:find("Клюёт", 1, true) or clean:find("клюёт", 1, true)
@@ -1665,6 +1833,11 @@ end
 
     Fish = {
         on_chat = on_chat,
+        on_note = function(msg)
+            dlog("FISH", "%s", msg)
+            activity_add(msg, "ok")
+        end,
+        suppress_starter = suppress_starter,
         release = release_held,
         thread = vision_thread,
         vision = vision,
@@ -1679,6 +1852,7 @@ end
     }
 end
 
+boot("fish module defined")
 -- ============================================================================
 -- МОДУЛЬ РАЗДЕЛКИ (ядро перенесено из ArizonaFishCutter без изменения алгоритмов)
 -- ============================================================================
@@ -1742,7 +1916,7 @@ local grid = {
 local function destroy_cap()
     if cap.bmp ~= NULL then gdi.AFC_DeleteObject(cap.bmp) end
     if cap.mem_dc ~= NULL then gdi.AFC_DeleteDC(cap.mem_dc) end
-    if cap.screen_dc ~= NULL then gdi.AFC_ReleaseDC(NULL, cap.screen_dc) end
+    if cap.screen_dc ~= NULL then user32.AFC_ReleaseDC(NULL, cap.screen_dc) end
     cap.screen_dc, cap.mem_dc, cap.bmp = NULL, NULL, NULL
     cap.buf, cap.buf32, cap.bmi = nil, nil, nil
     cap.ready = false
@@ -1770,14 +1944,14 @@ local function init_cap(hwnd, cw, ch, cx0, cy0)
     local w, h = x1 - rx, y1 - ry
     if w < 64 or h < 64 then return false end
 
-    local screen_dc = gdi.AFC_GetDC(NULL)
+    local screen_dc = user32.AFC_GetDC(NULL)
     if screen_dc == NULL then return false end
     local mem_dc = gdi.AFC_CreateCompatibleDC(screen_dc)
-    if mem_dc == NULL then gdi.AFC_ReleaseDC(NULL, screen_dc); return false end
+    if mem_dc == NULL then user32.AFC_ReleaseDC(NULL, screen_dc); return false end
     local bmp = gdi.AFC_CreateCompatibleBitmap(screen_dc, w, h)
     if bmp == NULL then
         gdi.AFC_DeleteDC(mem_dc)
-        gdi.AFC_ReleaseDC(NULL, screen_dc)
+        user32.AFC_ReleaseDC(NULL, screen_dc)
         return false
     end
 
@@ -2670,6 +2844,7 @@ end
     }
 end
 
+boot("cut module defined")
 -- ============================================================================
 -- ИНТЕРФЕЙС (mimgui): единое окно в стиле ArzResHelper
 -- ============================================================================
@@ -2693,7 +2868,14 @@ local function init_fonts()
     font_bold = add("segoeuib.ttf", 15.0) or add("arialbd.ttf", 15.0) or font_regular
     font_big = add("segoeuib.ttf", 24.0) or add("arialbd.ttf", 24.0) or font_bold or font_regular
 end
-init_fonts()
+boot("ui code ready")
+-- Шрифты добавляем только после инициализации рендерера: добавление шрифтов
+-- на этапе загрузки скрипта (когда ImGui уже создан другими скриптами) может
+-- приводить к падению игры.
+if imgui.OnInitialize then
+    imgui.OnInitialize(init_fonts)
+end
+boot("fonts scheduled")
 
 local function P(x, y) return imgui.ImVec2(x, y) end
 
@@ -2949,7 +3131,14 @@ local function stat_card(dl, x, y, w, h, label, value, accent, sub)
     end
 end
 
-local function draw_mode_card(dl, x, y, w, h, m, title, desc, keyname)
+local function mode_button_label(prefix, suffix)
+    if suffix and suffix ~= "" then
+        return u8(prefix .. " (" .. suffix .. ")")
+    end
+    return u8(prefix)
+end
+
+local function draw_mode_card(dl, x, y, w, h, m, title, desc, suffix, hint)
     local on = (suite.mode == m)
     card_box(dl, x, y, w, h,
         on and col(27, 31, 36) or COL.card,
@@ -2967,11 +3156,13 @@ local function draw_mode_card(dl, x, y, w, h, m, title, desc, keyname)
     end
     local bw = 180
     if ui_button(dl, "mode_btn_" .. m, x + 20, y + h - 50, bw, 36,
-        on and u8("Выключить (" .. keyname .. ")") or u8("Включить (" .. keyname .. ")"),
+        on and mode_button_label("Выключить", suffix) or mode_button_label("Включить", suffix),
         on and "soft" or "primary") then
         switch_mode_chat(m)
     end
-    dtext(dl, font_regular, x + 20 + bw + 12, y + h - 40, COL.dim, u8(keyname))
+    if hint and hint ~= "" then
+        dtext(dl, font_regular, x + 20 + bw + 12, y + h - 40, COL.dim, u8(hint))
+    end
 end
 
 local function draw_home(dl, x, y, w, h)
@@ -2982,9 +3173,9 @@ local function draw_home(dl, x, y, w, h)
     local card_y = y + 58
     local cw = (w - 14) / 2
     draw_mode_card(dl, x, card_y, cw, 150, 1, u8"Ловля",
-        u8"Мини-игра «Изгиб удилища»", "F8")
+        u8"Мини-игра «Изгиб удилища»", "", "/afs fish")
     draw_mode_card(dl, x + cw + 14, card_y, cw, 150, 2, u8"Разделка",
-        u8"Голова и хвост | Брюхо | Икра", "F10")
+        u8"Голова и хвост | Брюхо | Икра", "F10", "/afs cut")
 
     local ry = card_y + 150 + 14
     local gap = 12
@@ -3017,7 +3208,7 @@ local function draw_home(dl, x, y, w, h)
     end
 end
 
-local function draw_status_card(dl, x, y, w, m, status_text, detail_text, keyname)
+local function draw_status_card(dl, x, y, w, m, status_text, detail_text, suffix)
     local h = 88
     card_box(dl, x, y, w, h, COL.card, COL.border, 14)
     local on = (suite.mode == m)
@@ -3030,7 +3221,7 @@ local function draw_status_card(dl, x, y, w, m, status_text, detail_text, keynam
     local bw, bh = 178, 38
     local bx, by = x + w - bw - 22, y + 24
     if ui_button(dl, "status_btn_" .. m, bx, by, bw, bh,
-        on and u8("Выключить (" .. keyname .. ")") or u8("Включить (" .. keyname .. ")"),
+        on and mode_button_label("Выключить", suffix) or mode_button_label("Включить", suffix),
         on and "soft" or "primary") then
         switch_mode_chat(m)
     end
@@ -3040,7 +3231,7 @@ local function draw_fishing_tab(dl, x, y, w, h)
     dtext(dl, font_big, x, y, COL.text, u8"Автоловля")
     dtext(dl, font_regular, x, y + 30, COL.mute,
         u8"Мини-игра «Изгиб удилища»: поиск стрелки, жёлтой и зелёной зоны по пикселям.")
-    draw_status_card(dl, x, y + 54, w, 1, fish_status_text(), fish_detail_text(), "F8")
+    draw_status_card(dl, x, y + 54, w, 1, fish_status_text(), fish_detail_text(), "")
 
     local cy = y + 154
     local cw = (w - 14) / 2
@@ -3107,7 +3298,7 @@ local function draw_fishing_tab(dl, x, y, w, h)
     end
 
     dtext(dl, font_regular, x, y + h - 18, COL.dim,
-        u8"«Жёлтая зона» точнее, «Зелёная + жёлтая» прощает промахи. F7 - меню.")
+        u8"«Жёлтая зона» точнее, «Зелёная + жёлтая» прощает промахи. Меню: /afs menu.")
 
     if settings_dirty and not any_active then
         save_cfg()
@@ -3309,7 +3500,7 @@ local function draw_settings_tab(dl, x, y, w, h)
     dtext(dl, font_bold, x + 18, cy3 + 12, COL.text, u8"Управление и файлы")
     local ty = cy3 + 42
     local lines = {
-        { u8"F7 / F9 - меню    F8 - ловля    F10 - разделка", COL.text },
+        { u8"/afs menu - меню    /afs fish - ловля    /afs cut - разделка", COL.text },
         { u8"/afs, /afs fish | cut | off | menu | stats | reset | resetall | debug | log | help", COL.mute },
         { u8"/afish и /fc - быстрое вкл/выкл ловли и разделки (совместимость)", COL.mute },
         { u8"Настройки: moonloader/config/ArizonaFishingSuite.ini", COL.dim },
@@ -3335,13 +3526,13 @@ local function draw_about_tab(dl, x, y, w, h)
         dtext(dl, font_regular, tx, ty, colr or COL.text, txt)
         ty = ty + (gap or 21)
     end
-    line(u8"Arizona Fishing Suite v1.0.0 - автоловля и авторазделка рыбы Arizona RP.", COL.text)
+    line(u8"Arizona Fishing Suite v1.0.1 - автоловля и авторазделка рыбы Arizona RP.", COL.text)
     line(u8"Один скрипт, два взаимоисключающих режима: ловля ИЛИ разделка.", COL.mute)
     line(u8"Ловля: мини-игра «Изгиб удилища», автоподсечка, автозаброс.", COL.mute)
     line(u8"Разделка: «Голова и хвост», «Брюхо», «Икра», подтверждение окон.", COL.mute)
     line(u8"Захват экрана GDI, ввод WinAPI; память игры не читается.", COL.mute, 31)
     line(u8"Управление:", COL.accent, 23)
-    line(u8"F7 (или F9) - меню; F8 - ловля; F10 - разделка.", COL.text)
+    line(u8"Меню - /afs menu (или F9); ловля - /afs fish; разделка - /afs cut (или F10).", COL.text)
     line(u8"/afs - выключить режим или открыть меню; /afs help - все команды.", COL.text)
     line(u8"/afish и /fc - быстрый вкл/выкл ловли и разделки.", COL.text, 31)
     line(u8"Автозапуск следующей разделки:", COL.accent, 23)
@@ -3362,6 +3553,7 @@ local HEADER_H = 48
 local win_x, win_y = -1, -1
 local drag_start = nil
 
+boot("register window frame")
 imgui.OnFrame(function() return main_win[0] end, function()
     local sw, sh = getScreenResolution()
     if win_x < 0 then
@@ -3373,12 +3565,18 @@ imgui.OnFrame(function() return main_win[0] end, function()
 
     imgui.SetNextWindowSize(P(WIN_W, WIN_H), imgui.Cond.Always)
     imgui.SetNextWindowPos(P(win_x, win_y), imgui.Cond.Always)
-    imgui.PushStyleVar(imgui.StyleVar.WindowPadding, P(0, 0))
-    imgui.PushStyleColor(imgui.Col.Border, imgui.ImVec4(0, 0, 0, 0))
-    imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0, 0, 0, 0))
+    -- В разных сборках mimgui набор функций для style var отличается.
+    -- Используем vec2-вариант, только если он доступен; иначе окно
+    -- отрисуется со стандартным отступом, но не упадёт.
+    local padded = false
+    if imgui.PushStyleVarVec2 and imgui.PopStyleVar and imgui.StyleVar.WindowPadding then
+        imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, P(0, 0))
+        padded = true
+    end
     imgui.Begin(u8"Arizona Fishing Suite##main", main_win,
         imgui.WindowFlags.NoResize + imgui.WindowFlags.NoScrollbar
-        + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoBringToFrontOnFocus)
+        + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoBringToFrontOnFocus
+        + imgui.WindowFlags.NoBackground)
 
     local winPos = imgui.GetWindowPos()
     local ox, oy = winPos.x, winPos.y
@@ -3453,7 +3651,7 @@ imgui.OnFrame(function() return main_win[0] end, function()
     dl:AddCircleFilled(P(ox + 30, sc_y + 21), 5, on and COL.accent or COL.mute, 16)
     dtext(dl, font_bold, ox + 42, sc_y + 11, on and COL.accent or COL.mute,
         side_labels[suite.mode + 1] or side_labels[1])
-    dtext(dl, font_regular, ox + 16, sc_y + 36, COL.dim, u8"F8 / F10 - вкл/выкл")
+    dtext(dl, font_regular, ox + 16, sc_y + 36, COL.dim, u8"/afs fish | /afs cut")
 
     -- правая часть
     local cx, cy = ox + SIDEBAR_W + 26, oy + HEADER_H + 18
@@ -3477,19 +3675,16 @@ imgui.OnFrame(function() return main_win[0] end, function()
 
     imgui.Dummy(P(WIN_W, WIN_H - 2))
     imgui.End()
-    imgui.PopStyleColor(2)
-    imgui.PopStyleVar(1)
+    if padded then imgui.PopStyleVar(1) end
 end)
 
+boot("window frame registered")
 -- Оверлей (не перехватывает ввод)
 imgui.OnFrame(function()
     return suite.mode ~= 0 and show_overlay[0] and not main_win[0]
 end, function()
     local sw, sh = getScreenResolution()
     imgui.SetNextWindowPos(P(sw - 10, sh - 130), imgui.Cond.Always, P(1, 0))
-    imgui.PushStyleVar(imgui.StyleVar.WindowPadding, P(14, 10))
-    imgui.PushStyleColor(imgui.Col.WindowBg, imgui.ImVec4(0.07, 0.08, 0.10, 0.90))
-    imgui.PushStyleColor(imgui.Col.Border, imgui.ImVec4(0.20, 0.87, 0.47, 0.30))
     local flags = imgui.WindowFlags.NoDecoration + imgui.WindowFlags.NoInputs
         + imgui.WindowFlags.NoMove + imgui.WindowFlags.AlwaysAutoResize
         + imgui.WindowFlags.NoSavedSettings + imgui.WindowFlags.NoFocusOnAppearing
@@ -3535,9 +3730,9 @@ end, function()
     else
         imgui.End()
     end
-    imgui.PopStyleColor(2)
-    imgui.PopStyleVar(1)
 end)
+
+boot("overlay frame registered")
 
 -- ============================================================================
 -- Точка входа
@@ -3576,13 +3771,15 @@ function onScriptTerminate(scr, quitGame)
 end
 
 function main()
+    boot("main begin")
     while not isSampAvailable() do wait(100) end
+    boot("samp available")
 
     sampRegisterChatCommand("afs", cmd_afs)
     sampRegisterChatCommand("afish", cmd_afish)
     sampRegisterChatCommand("fc", cmd_fc)
 
-    chat("Arizona Fishing Suite загружен. F7 - меню, F8 - ловля, F10 - разделка, /afs help.")
+    chat("Arizona Fishing Suite загружен. /afs menu - меню, /afs fish - ловля, /afs cut - разделка.")
     local sw, sh = getScreenResolution()
     dlog("INIT", "скрипт запущен; экран %dx%d; настройки: рыбалка target=%d press=%d hold=%s hook=%s recast=%s; разделка confirm=%s autonext=%s key=F%d",
         sw, sh, f_target[0], f_press[0], tostring(f_hold[0]), tostring(f_autohook[0]),
@@ -3592,16 +3789,19 @@ function main()
 
     lua_thread.create(Fish.thread)
     lua_thread.create(Cut.thread)
+    boot("threads started")
+    if boot_fh then
+        boot("loaded")
+        boot_fh:close()
+        boot_fh = nil
+    end
 
     local last_state_log = 0
     while true do
         wait(10)
-        if wasKeyPressed(0x76) or wasKeyPressed(0x78) then
+        if wasKeyPressed(0x78) then
             main_win[0] = not main_win[0]
-            dlog("KEY", "меню: %s", main_win[0] and "открыто" or "закрыто")
-        end
-        if wasKeyPressed(0x77) then
-            switch_mode_chat(1)
+            dlog("KEY", "меню (F9): %s", main_win[0] and "открыто" or "закрыто")
         end
         if wasKeyPressed(0x79) then
             switch_mode_chat(2)
